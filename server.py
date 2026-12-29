@@ -252,14 +252,18 @@ def session(req: Request, lesson_id: str = ""):
         ).fetchone()
     if not row:
         return {"signedIn": False}
-    data = state(row[0])
+    data = load_state(row[0])
     if lesson_id:
         data["lesson"] = course(lesson_id)
-    return data
+    return JSONResponse(data)
 
 
 @app.get("/api/me")
 def state(u=Depends(user)):
+    return JSONResponse(load_state(u))
+
+
+def load_state(u):
     with db() as con:
         settings = Settings(
             **json.loads(
@@ -269,14 +273,19 @@ def state(u=Depends(user)):
             )
         )
         events = [
-            dict(**dict(e), data=json.loads(e["payload"]))
+            dict(
+                id=e[0],
+                ts=e[1],
+                course=e[2],
+                scope=e[3],
+                kind=e[4],
+                data=json.loads(e[5]),
+            )
             for e in con.execute(
                 "SELECT id,ts,course,scope,kind,payload FROM events WHERE name=? ORDER BY ts",
                 (u,),
             )
         ]
-        for e in events:
-            del e["payload"]
         clips = [
             dict(e)
             for e in con.execute(
@@ -286,7 +295,7 @@ def state(u=Depends(user)):
         ]
     return dict(
         name=u,
-        settings=settings,
+        settings=settings.model_dump(),
         events=events,
         clips=clips,
         catalog=catalog,
