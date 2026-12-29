@@ -471,6 +471,11 @@ function endpart() {
   else finishPlayback();
 }
 function finishPlayback() {
+  if (playback === "all" || sound.ended) {
+    $("#seek").value = 0;
+    $("#elapsed").textContent = "0:00";
+    lastPaint = -1;
+  }
   playback = null;
   highlight(0);
   playUI(false);
@@ -596,6 +601,9 @@ async function startRecording(s) {
   stop();
   paused = false;
   playback = null;
+  shadow = repeating = false;
+  highlight(0);
+  playUI(false);
   if (clipBlob && !confirm("开始新录音会替换本页未保存的录音，继续吗？"))
     return;
   if (!navigator.mediaDevices?.getUserMedia)
@@ -923,8 +931,12 @@ async function act(cmd, el) {
       await listen(s);
       break;
     case "full":
+      shadow = repeating = false;
       stop();
       finishPlayback();
+      $("#seek").value = 0;
+      $("#elapsed").textContent = "0:00";
+      lastPaint = -1;
       scope = "all";
       paused = false;
       panel();
@@ -939,7 +951,6 @@ async function act(cmd, el) {
         await listen(playback, true);
         break;
       }
-      repeating = false;
       await listen(
         shadow ? "p" + (active || 1) : "all",
         false,

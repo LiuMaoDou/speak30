@@ -98,6 +98,7 @@ location /practice/ {
 export BASE=http://localhost:18732 TEST_USER=qa TEST_PASSWORD_FILE=/path/to/test-password
 TRACKS=1 node tests/courses.cjs
 node tests/browser.cjs
+FULL=1 node tests/playback.cjs
 ```
 
 首版离线验收通过 7 组后端测试和 60 个课程路由检查，覆盖 183 条音频的 Range 请求。浏览器使用 Chromium 1440/360 和 WebKit 390/820 像素视口，Chromium 使用模拟音源。浏览器模拟无法替代真机麦克风和已授权的真实评测联调。
