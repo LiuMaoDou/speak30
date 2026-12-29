@@ -1,0 +1,22 @@
+services:
+  app:
+    image: speak30:${TAG:-local}
+    build: .
+    restart: unless-stopped
+    env_file: ${CONFIG:-.env}
+    ports:
+      - "127.0.0.1:${PORT:-18732}:8000"
+    volumes:
+      - ${STORAGE:-./data}:/data
+      - ${COURSES:-./content}:/content:ro
+    read_only: true
+    tmpfs: [/tmp]
+    mem_limit: 384m
+    pids_limit: 96
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+      interval: 30s
+      timeout: 6s
+      retries: 3
