@@ -46,7 +46,11 @@ def test_private():
     for p in ["me", "audio/en-01", "course/en-01"]:
         assert c.get("/api/" + p).status_code == 401
     assert c.post("/api/login", json={}).status_code == 403
+    assert c.get("/api/session?lesson_id=en-01").json() == {"signedIn": False}
     c = client("test1")
+    assert c.get("/api/session?lesson_id=en-01").json()["lesson"]["id"] == "en-01"
+    assert "lesson" not in c.get("/api/session").json()
+    assert c.get("/api/session?lesson_id=zh-99").status_code == 404
     assert (
         c.post("/api/logout", headers={"origin": "https://example.invalid"}).status_code
         == 403

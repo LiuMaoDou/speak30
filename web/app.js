@@ -1261,8 +1261,12 @@ document.addEventListener("visibilitychange", () => {
   }
 });
 async function boot() {
+  const path = location.pathname.slice(base.length);
+  const query = /^\/(en|zh)\/\d\d$/.test(path)
+    ? "?lesson_id=" + path.slice(1).replace("/", "-")
+    : "";
   try {
-    state = await api("session");
+    state = await api("session" + query);
     if (state.signedIn === false) {
       state = null;
       login();
@@ -1285,9 +1289,7 @@ async function boot() {
     sync();
   } catch {}
   lang = new URL(location.href).searchParams.get("lang") === "zh" ? "zh" : "en";
-  const path = location.pathname.slice(base.length);
-  if (/^\/(en|zh)\/\d\d$/.test(path))
-    current = await api("course/" + path.slice(1).replace("/", "-"));
+  current = state.lesson;
   document.title =
     (current?.title ||
       { "/study": "学习中心", "/settings": "设置", "/library": "课程" }[path] ||

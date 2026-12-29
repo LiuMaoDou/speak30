@@ -244,13 +244,18 @@ def settings(s: Settings, u=Depends(user)):
 
 
 @app.get("/api/session")
-def session(req: Request):
+def session(req: Request, lesson_id: str = ""):
     with db() as con:
         row = con.execute(
             "SELECT name FROM sessions WHERE id=? AND expires>?",
             (sid(req), time.time()),
         ).fetchone()
-    return state(row[0]) if row else {"signedIn": False}
+    if not row:
+        return {"signedIn": False}
+    data = state(row[0])
+    if lesson_id:
+        data["lesson"] = course(lesson_id)
+    return data
 
 
 @app.get("/api/me")
