@@ -1,3 +1,9 @@
+import {
+  matchSentences,
+  matchWords,
+  needsReview,
+  normalize,
+} from "./review.js";
 import { recorder } from "./recorder.js";
 const base = new URL("../", import.meta.url).pathname.slice(0, -1);
 const $ = (s) => document.querySelector(s),
@@ -421,6 +427,7 @@ function playUI(on) {
   $("[data-cmd=shadow]").classList.toggle("on", shadow);
 }
 function stop() {
+  stopDrill();
   clearTimeout(loopTimer);
   cancelAnimationFrame(interval);
   sound.pause();
@@ -679,6 +686,11 @@ function aggregate() {
       : "未完成 · " + Math.floor((n / total) * 100) + "% 已覆盖";
   return `<details class="weighted"><summary>${progress}</summary>本站按各段历史最佳与${lang === "zh" ? "汉字" : "英文词"}数加权，与整篇评测分分列。${missing.length ? "待评段落 " + missing.join("、") : ""}</details>`;
 }
+const positions = new WeakMap();
+function aligned(e) {
+  if (!positions.has(e)) positions.set(e, matchWords(current, e));
+  return positions.get(e);
+}
 function annotation(s) {
   const latest = state.events.findLast(
     (e) =>
@@ -688,59 +700,201 @@ function annotation(s) {
       e.data.version === current.version &&
       (e.scope === "p" + s.id || e.scope === "all"),
   );
-  const words = latest?.data?.words;
-  if (!words?.length) return esc(s.text);
-  const problems = words.filter(
-    (w) => w.issue || (w.score != null && w.score < settings.threshold),
+  if (!latest) return esc(s.text);
+  let html = "",
+    cursor = 0;
+  for (const { word, hit } of aligned(latest)) {
+    if (hit?.segment !== s.id || !needsReview(word, settings.threshold))
+      continue;
+    const end = hit.offset + hit.end - hit.start;
+    html +=
+      esc(s.text.slice(cursor, hit.offset)) +
+      '<mark title="' +
+      esc(word.issue || points(word.score)) +
+      '">' +
+      esc(s.text.slice(hit.offset, end)) +
+      "</mark>";
+    cursor = end;
+  }
+  return html + esc(s.text.slice(cursor));
+}
+const dimensions = {
+  accuracy: ["准确度", "先听清易错词，再把它放回原句跟读。"],
+  standard: ["标准度", "对照示范，比较元音和词尾辅音的发音。"],
+  phone: ["声韵", "挑一个不熟的字，先分开读声母和韵母，再合起来。"],
+  tone: ["声调", "先听单字的音高变化，再跟着原句读一遍。"],
+  fluency: ["流利度", "在标点处换气，试着把同一意群连起来读。"],
+  integrity: ["完整度", "对照原文回听录音，先检查漏读和重复的地方。"],
+};
+const points = (n) => (n == null ? "不可用" : Number(n.toFixed(2)).toString());
+function wordLabel(w) {
+  const symbol = w.symbol?.match(/^[a-züv]+[0-5]$/i)
+    ? " · " + w.symbol.replace(/0$/, "5")
+    : "";
+  return (
+    "<b>" +
+    esc(w.text === "i" ? "I" : w.text) +
+    "</b>" +
+    esc(symbol) +
+    (w.score != null ? " · " + points(w.score) + " 分" : "") +
+    (w.issue ? ' <span class="issue">' + esc(w.issue) + "</span>" : "")
   );
-  const parts =
-    lang === "en"
-      ? s.text.split(/([a-zA-Z]+(?:['’][a-zA-Z]+)*)/)
-      : Array.from(s.text);
-  const norm = (t) => t.toLowerCase().replaceAll("’", "'");
-  const seen = norm(
-    latest.scope === "all"
-      ? current.segments.map((p) => p.text).join(" ")
-      : s.text,
+}
+function syllables(w) {
+  return w.syllables?.length
+    ? "<small>音节分　" +
+        w.syllables
+          .map((x) => "第 " + x.index + " 音节 " + points(x.score))
+          .join("　") +
+        "</small>"
+    : "";
+}
+function drillButton(type, key, label, text) {
+  if (typeof key !== "string" || !/^[a-f0-9]{16}$/.test(key)) key = null;
+  if (!key && !window.speechSynthesis) return "";
+  const title = label + " · " + text + (key ? "" : "（设备朗读）");
+  return button(
+    "drill:" + type + "-" + (key || "device"),
+    "volume-2",
+    label + (key ? "" : " · 设备"),
+    "drill",
+    title,
   );
-  return parts
-    .map((part) => {
-      if (!part.trim()) return esc(part);
-      const fault = problems.find((w) => norm(w.text) === norm(part));
-      if (!fault || seen.split(norm(part)).length !== 2) return esc(part);
-      return `<mark title="${esc(fault.issue || fault.score)}">${esc(part)}</mark>`;
-    })
-    .join("");
+}
+function retry({ word: w, hit }) {
+  const text = hit?.sentence.text,
+    key = normalize(w.text);
+  const tracks = current.pronunciations || {};
+  const audio =
+    tracks[key + (w.symbol || "").replace(/0$/, "5")] || tracks[key];
+  const quote = hit
+    ? esc(text.slice(0, hit.start)) +
+      "<mark>" +
+      esc(text.slice(hit.start, hit.end)) +
+      "</mark>" +
+      esc(text.slice(hit.end))
+    : "";
+  return `<div class="retry">
+    <div class="word-line">${wordLabel(w)}</div>${syllables(w)}
+    ${hit ? `<p class="context" lang="${lang}">${quote}</p>` : "<small>未能唯一定位原句</small>"}
+    <div class="drills">${drillButton("words", audio, lang === "en" ? "听单词" : "听单字", w.text)}
+    ${hit ? drillButton("sentences", hit.sentence.track, "听原句", text) : ""}</div>
+  </div>`;
 }
 function feedback(e) {
   const v = e.data,
-    pass = v.total >= settings.threshold;
-  const words = (v.words || []).filter(
-    (w) => w.issue || (w.score !== null && w.score < settings.threshold),
-  );
-  return `<div class="result"><strong>${pass ? "已达标" : "继续练习"} · ${v.total} 分</strong><p>${Object.entries(
-    {
-      accuracy: "准确度",
-      phone: "声韵",
-      tone: "声调",
-      fluency: "流利度",
-      integrity: "完整度",
-    },
-  )
-    .filter(([k]) =>
-      lang === "zh" ? k !== "accuracy" : !["phone", "tone"].includes(k),
-    )
-    .map(([k, label]) => label + " " + (v[k] ?? "不可用"))
-    .join("　")}</p>${words.length ? "<small>建议重练</small>" : ""}${words
-    .map((w) => {
-      const hits = current.segments.filter((s) =>
-        s.text.toLowerCase().includes(w.text.toLowerCase()),
-      );
-      const i = segment(e.scope) || (hits.length === 1 ? hits[0].id : null);
-      return `<span class="issue">${esc(w.text)} · ${esc(w.issue ?? w.score)}${i ? button("hear:p" + i, "volume-2", "原句", "mini") : ""}</span>`;
-    })
-    .join("")}</div>`;
+    pass = v.total >= settings.threshold,
+    zh = lang === "zh";
+  const rows = aligned(e),
+    review = rows.filter((r) => needsReview(r.word, settings.threshold));
+  const keys = zh
+    ? ["phone", "tone", "fluency", "integrity"]
+    : ["accuracy", "standard", "fluency", "integrity"];
+  const lowest = keys
+    .filter((k) => v[k] != null && v[k] < settings.threshold)
+    .sort((a, b) => v[a] - v[b])[0];
+  const advice = lowest
+    ? dimensions[lowest][1]
+    : review.length
+      ? "先听标出的字词，再跟着原句连读两遍。"
+      : "";
+  const count = review.length;
+  const sub = v.sentences || [];
+  const source = sub.length ? matchSentences(current, e) : [];
+  return `<div class="result">
+  <small>讯飞评测 · ${esc(new Date(e.ts).toLocaleString("zh-CN"))}</small>
+  <strong>${pass ? "已达标" : "继续练习"} · ${points(v.total)} 分</strong>
+  <div class="metrics">${keys.map((k) => `<div><span>${dimensions[k][0]}</span><b>${points(v[k])}</b></div>`).join("")}</div>
+  ${advice ? `<p class="advice"><b>练习建议</b>　${advice}</p>` : ""}
+  ${
+    count
+      ? `<h3>建议重练 · ${count} 处</h3>${review.slice(0, 3).map(retry).join("")}
+    ${count > 3 ? `<details><summary>其余 ${count - 3} 处重练建议</summary>${review.slice(3).map(retry).join("")}</details>` : ""}`
+      : ""
+  }
+  ${
+    sub.length
+      ? `<details><summary>${zh ? "分句" : "逐句"}评分 · ${sub.length} 句</summary>${sub
+          .map(
+            (s, i) =>
+              `<div class="sentence-score"><b>${i + 1}. ${esc(s.text)}</b>${s.total != null ? " · " + points(s.total) + " 分" : ""}<small>${keys
+                .filter((k) => s[k] != null)
+                .map((k) => dimensions[k][0] + " " + points(s[k]))
+                .join(
+                  "　",
+                )}</small>${source[i]?.track ? drillButton("sentences", source[i].track, "听原句", source[i].text) : ""}</div>`,
+          )
+          .join("")}</details>`
+      : ""
+  }
+  ${
+    rows.length
+      ? `<details><summary>${zh ? "逐字反馈" : "逐词反馈"} · ${rows.length} ${zh ? "字" : "词"}</summary>
+  <small>${zh ? "拼音数字 1–4 表示声调，5 表示轻声。" : ""}只列出讯飞返回的分数和错误标记。</small>
+  ${rows.map(({ word }) => `<div class="unit">${wordLabel(word)}${syllables(word)}</div>`).join("")}</details>`
+      : "<small>本次没有可用的字词明细。</small>"
+  }
+  </div>`;
 }
+
+let drillPlayer, drillButtonActive;
+function stopDrill() {
+  drillPlayer?.pause();
+  drillPlayer = null;
+  drillButtonActive?.classList.remove("on");
+  drillButtonActive?.setAttribute("aria-pressed", "false");
+  drillButtonActive = null;
+}
+async function playDrill(id, el) {
+  const same = drillButtonActive === el;
+  stop();
+  paused = false;
+  playback = null;
+  highlight(0);
+  playUI(false);
+  if (same) return;
+  const [kind, key] = id.split("-");
+  const row = el.closest(".retry");
+  drillButtonActive = el;
+  el.classList.add("on");
+  el.setAttribute("aria-pressed", "true");
+  if (key === "device") {
+    const part = row.querySelector(
+      kind === "words" ? ".word-line b" : ".context",
+    );
+    utter = new SpeechSynthesisUtterance(part.textContent);
+    utter.lang = lang === "en" ? "en-US" : "zh-CN";
+    utter.rate = settings.speed;
+    utter.onend = () => {
+      utter = null;
+      stopDrill();
+    };
+    utter.onerror = () => {
+      utter = null;
+      stopDrill();
+      toast("设备朗读不可用，请检查语音包");
+    };
+    window.speechSynthesis.speak(utter);
+    return;
+  }
+  const audio = new Audio(base + "/api/drill/" + kind + "/" + key);
+  drillPlayer = audio;
+  audio.playbackRate = settings.speed;
+  audio.onended = () => {
+    if (drillPlayer === audio) stopDrill();
+  };
+  try {
+    await audio.play();
+  } catch {
+    if (drillPlayer === audio) {
+      stopDrill();
+      toast("示范音频无法加载，请重试");
+    }
+  }
+}
+modal.addEventListener("close", () => {
+  if (modal.contains(drillButtonActive)) stop();
+});
 async function score() {
   if (!clipBlob || scope !== clipScope || processing) return;
   const cs = scope;
@@ -756,6 +910,12 @@ async function score() {
     state.events.push(e);
     processing = false;
     panel();
+    const container = $("#mobilePractice.open") || $("aside");
+    if (container)
+      container.scrollTop +=
+        $("#feedback").getBoundingClientRect().top -
+        container.getBoundingClientRect().top -
+        12;
     for (const s of current.segments)
       $("#p" + s.id + " p").innerHTML = annotation(s);
     $$(".actions").forEach((node) => {
@@ -922,8 +1082,9 @@ async function act(cmd, el) {
       el.innerHTML = icon(focused ? "minimize" : "maximize");
       if (!focused && innerWidth > 860) fold();
       break;
-    case "hear":
-      modal.close();
+    case "drill":
+      await playDrill(s, el);
+      break;
     case "loop":
     case "listen":
       shadow = false;
@@ -942,6 +1103,10 @@ async function act(cmd, el) {
       panel();
       break;
     case "play":
+      if (drillButtonActive) {
+        stop();
+        break;
+      }
       if ((!sound.paused || !phrase.paused || utter) && !paused) {
         paused = true;
         stop();
@@ -1155,7 +1320,8 @@ document.addEventListener("change", async (e) => {
     if (el.id === "rate") {
       sound.playbackRate = phrase.playbackRate = +el.value;
       await setPrefs({ speed: +el.value });
-      if (utter) await listen(playback, false, active);
+      if (drillPlayer) drillPlayer.playbackRate = +el.value;
+      if (utter && playback) await listen(playback, false, active);
     }
     if (el.id === "import" && el.files[0]) {
       const doc = JSON.parse(await el.files[0].text());
@@ -1229,7 +1395,14 @@ function bindRoom() {
   panel();
   log("start", "all");
   setInterval(() => {
-    if (recording || !sound.paused || !phrase.paused || !mine.paused || utter) {
+    if (
+      recording ||
+      drillPlayer ||
+      !sound.paused ||
+      !phrase.paused ||
+      !mine.paused ||
+      utter
+    ) {
       practiced++;
       if (practiced >= 15) flush();
     }

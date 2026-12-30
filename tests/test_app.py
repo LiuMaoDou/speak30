@@ -184,3 +184,62 @@ def test_import_atomic():
     assert c.get("/api/me").json()["events"] == []
     assert c.post("/api/import", json=[e, e]).json() == {"count": 1}
     assert c.get("/api/me").json()["events"][0]["data"]["imported"]
+
+
+def test_english_detail():
+    raw = b"""<read_sentence><rec_paper><read_chapter total_score="87" standard_score="80.5" word_count="6">
+    <sentence content="a test" total_score="76.1" word_count="2" standard_score="0" fluency_score="71">
+    <word content="sil" dp_message="32"/><word content="a" total_score="92" />
+    <word content="test" total_score="60"><syll content="t eh s t" syll_score="65" serr_msg="1"/></word>
+    <word content="." total_score="0"/><word content="content" dp_message="16"/>
+    </sentence></read_chapter></rec_paper></read_sentence>"""
+    result = ise.parse(raw, "en")
+    assert result["standard"] == 80.5
+    assert result["sentences"] == [dict(text="a test", total=76.1, fluency=71)]
+    assert [w["text"] for w in result["words"]] == ["a", "test", "content"]
+    assert result["words"][1]["syllables"] == [dict(index=1, score=65)]
+    assert result["words"][1]["issue"] == "第 1 音节有误"
+    assert result["words"][2]["issue"] == "漏读"
+    with pytest.raises(ise.EvaluationError):
+        ise.parse(b'<read_sentence><sentence total_score="95"/></read_sentence>', "en")
+
+
+def test_mandarin_detail():
+    raw = """<read_chapter total_score="81" accuracy_score="0" phone_score="80">
+    <sentence content="早安" fluency_score="0" phone_score="78" total_score="80" tone_score="82">
+    <word content="早"><syll content="早" symbol="zao3"><phone content="z" is_yun="0" perr_msg="1"/>
+    <phone content="ao" is_yun="1" perr_msg="3"/></syll></word>
+    <word content="安"><syll content="安" dp_message="16" symbol="an1"><phone content="an" dp_message="16" perr_msg="16"/></syll></word>
+    <word content="好"><syll content="好"><phone content="h" perr_level_msg="3"/></syll></word>
+    </sentence></read_chapter>"""
+    result = ise.parse(raw.encode(), "zh")
+    assert result["sentences"] == [dict(text="早安", phone=78, tone=82, total=80)]
+    assert "accuracy" not in result
+    assert result["words"][0] == dict(
+        text="早", score=None, symbol="zao3", issue="声母有误、韵母有误、声调有误"
+    )
+    assert result["words"][1]["issue"] == "漏读"
+    assert result["words"][2]["issue"] is None
+
+
+def test_drill_private(monkeypatch, tmp_path):
+    monkeypatch.setattr(s, "CONTENT", tmp_path)
+    key = "0123456789abcdef"
+    for kind in ("words", "sentences"):
+        (tmp_path / kind).mkdir()
+        (tmp_path / kind / (key + ".mp3")).write_bytes(b"12345678")
+        path = f"/api/drill/{kind}/{key}"
+        assert TestClient(s.app).get(path).status_code == 401
+        c = client("test-" + kind)
+        r = c.get(path, headers={"Range": "bytes=0-2"})
+        assert r.status_code == 206 and r.content == b"123"
+        assert c.get(path + "0").status_code == 404
+        assert c.get("/api/drill/media/" + key).status_code == 404
+
+
+def test_rejected_chapter():
+    with pytest.raises(ise.EvaluationError, match="未计分.*按段重读"):
+        ise.parse(
+            b'<read_chapter is_rejected="true" except_info="28676" total_score="19"/>',
+            "en",
+        )

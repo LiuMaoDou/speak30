@@ -1,11 +1,12 @@
 from server import db, create_user, catalog, courses, CONTENT
-import getpass, sys, pathlib, sqlite3, subprocess
+import getpass, sys, pathlib, sqlite3, subprocess, re
 
 
 def check():
     ids = {f"{lang}-{n:02}" for lang in ("en", "zh") for n in range(1, 31)}
     assert len(catalog) == 60 and set(courses) == ids
     texts = set()
+    drills = set()
     for cid, c in courses.items():
         ss = c["segments"]
         assert c["id"] == cid and c["challenge"] and c["focus"] and c["intro"]
@@ -20,6 +21,20 @@ def check():
         text = "".join(s["text"] for s in ss)
         assert text not in texts
         texts.add(text)
+        for key in c.get("pronunciations", {}).values():
+            drills.add(("words", key))
+        for s in ss:
+            parts = s.get("sentences", [])
+            if parts:
+                assert "".join(s["text"].split()) == "".join(
+                    "".join(r["text"].split()) for r in parts
+                )
+                pos = s["start"]
+                for r in parts:
+                    assert r["start"] == pos and r["end"] > pos and r["text"].strip()
+                    pos = r["end"]
+                    drills.add(("sentences", r["track"]))
+                assert pos == s["end"]
         if c.get("duration"):
             f = CONTENT / "media" / (cid + ".mp3")
             assert f.is_file()
@@ -60,6 +75,16 @@ def check():
                 assert abs(dur - c["duration"]) < 0.1
         elif "--require-audio" in sys.argv:
             raise ValueError(cid + " 缺音频")
+    for kind, key in drills:
+        assert re.fullmatch("[a-f0-9]{16}", key)
+        f = CONTENT / kind / (key + ".mp3")
+        assert f.is_file() and f.stat().st_size > 0
+        if "--decode" in sys.argv:
+            subprocess.run(
+                ["ffmpeg", "-v", "error", "-xerror", "-i", str(f), "-f", "null", "-"],
+                check=True,
+            )
+    print(len(drills), "drill clips verified")
     print(
         "60 courses verified,",
         sum(bool(c.get("duration")) for c in catalog),

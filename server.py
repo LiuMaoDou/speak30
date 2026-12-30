@@ -211,6 +211,20 @@ def focus_audio(cid: str, num: int, u=Depends(user)):
     )
 
 
+@app.get("/api/drill/{kind}/{key}")
+def drill_audio(kind: str, key: str, u=Depends(user)):
+    if kind not in ("words", "sentences") or not re.fullmatch("[a-f0-9]{16}", key):
+        fail("未找到练习音频", 404)
+    path = CONTENT / kind / (key + ".mp3")
+    if not path.is_file():
+        fail("未找到练习音频", 404)
+    return FileResponse(
+        path,
+        media_type="audio/mpeg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
+
+
 @app.get("/api/audio/{cid}")
 def audio(cid: str, u=Depends(user)):
     if not course(cid).get("duration"):

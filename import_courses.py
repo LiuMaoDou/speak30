@@ -1,7 +1,7 @@
 """Publish one pre-extracted, trusted and verified course revision into an empty directory."""
 
 from pathlib import Path
-import argparse, hashlib, json, os, shutil, sys, tempfile, subprocess
+import argparse, hashlib, json, os, re, shutil, sys, tempfile, subprocess
 
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument("source", type=Path)
@@ -27,6 +27,22 @@ for row in rows:
     for j, t in enumerate(d["focus"], 1):
         if t.get("track"):
             paths.append(f"media/{cid}-s{j}.mp3")
+    for kind, keys in (
+        ("words", d.get("pronunciations", {}).values()),
+        (
+            "sentences",
+            [
+                item["track"]
+                for seg in d["segments"]
+                for item in seg.get("sentences", [])
+            ],
+        ),
+    ):
+        for key in keys:
+            if not re.fullmatch("[a-f0-9]{16}", key):
+                sys.exit(f"bad drill key: {cid}")
+            paths.append(f"{kind}/{key}.mp3")
+paths = list(dict.fromkeys(paths))
 dst.parent.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(dir=dst.parent) as tmp:
     staging = Path(tmp) / "release"
