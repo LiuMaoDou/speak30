@@ -1313,3 +1313,81 @@ mark {
 .sentence-score .drill {
   margin-top: 8px;
 }
+
+.quick {
+  margin-bottom: 24px;
+}
+#quick [hidden] {
+  display: none;
+}
+.quick small,
+.quick .metrics > div {
+  font-size: 14px;
+}
+.quick-top,
+.quick-actions,
+#quick-clip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+.quick-top > div:first-child {
+  flex: 1 1 300px;
+}
+.quick h2 {
+  margin-bottom: 4px;
+}
+.quick-privacy,
+.quick-status:not(:empty),
+#quick-clip,
+#quick-text,
+#quick-retry {
+  margin-top: 14px;
+}
+.quick-status {
+  color: var(--green);
+  font-variant-numeric: tabular-nums;
+}
+.quick-status.red {
+  color: var(--warm);
+}
+.quick-actions button {
+  min-height: 46px;
+}
+.quick-actions .stop {
+  background: var(--peach);
+  color: var(--warm);
+}
+#quick-clip audio {
+  margin: 0;
+  flex: 1 1 280px;
+  min-width: 0;
+}
+#quick-draft {
+  line-height: 1.65;
+  margin-bottom: 0;
+  resize: vertical;
+}
+.quick .metrics b {
+  font-size: 19px;
+}
+.quick .result > strong {
+  font-size: 26px;
+}
+@media (min-width: 720px) {
+  .quick .metrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 620px) {
+  .quick-top .tabs,
+  .quick-actions {
+    width: 100%;
+  }
+  .quick-top .tabs button,
+  .quick-actions button:first-child,
+  .quick-actions .stop {
+    flex: 1;
+  }
+}

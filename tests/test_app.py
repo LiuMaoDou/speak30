@@ -243,3 +243,88 @@ def test_rejected_chapter():
             b'<read_chapter is_rejected="true" except_info="28676" total_score="19"/>',
             "en",
         )
+
+
+def test_quick_transcription(monkeypatch):
+    path = "/api/transcribe?lang=zh"
+    assert (
+        TestClient(s.app, headers={"X-Speak": "1"})
+        .post(path, content=audio())
+        .status_code
+        == 401
+    )
+    c = client("quick-asr")
+    monkeypatch.setattr(s.transcribe, "ready", lambda: False)
+    assert c.post(path, content=audio()).status_code == 503
+    monkeypatch.setattr(s.transcribe, "ready", lambda: True)
+    assert c.post(path.replace("zh", "yue"), content=audio()).status_code == 400
+    assert c.post(path, content=audio(vol=0)).status_code == 400
+    assert c.post(path, content=audio(181 * 16000)).status_code == 413
+
+    async def recognize(lang, pcm):
+        assert lang == "zh" and len(pcm) == 32000
+        return "树叶落了。"
+
+    monkeypatch.setattr(s.transcribe, "run", recognize)
+    assert c.post(path, content=audio()).json() == {"text": "树叶落了。"}
+
+    async def silence(*args):
+        return "..."
+
+    monkeypatch.setattr(s.transcribe, "run", silence)
+    assert c.post(path, content=audio()).status_code == 422
+
+    async def timeout(*args):
+        raise TimeoutError()
+
+    monkeypatch.setattr(s.transcribe, "run", timeout)
+    assert c.post(path, content=audio()).status_code == 504
+    assert c.get("/api/me").json()["clips"] == []
+
+
+def test_quick_score(monkeypatch):
+    c = client("quick-ise")
+    path = "/api/quick-score"
+
+    def submit(text="We went home.", lang="en", speech=None):
+        return c.post(
+            path,
+            data={"text": text, "lang": lang},
+            files={"audio": ("speech.wav", speech or audio(), "audio/wav")},
+        )
+
+    monkeypatch.setattr(ise, "ready", lambda: False)
+    assert submit().status_code == 503
+    monkeypatch.setattr(ise, "ready", lambda: True)
+    for bad in ("", "[topic] test", "好", "a " * 101):
+        assert submit(bad).status_code == 400
+    assert submit(lang="yue").status_code == 400
+    assert submit(speech=b"invalid").status_code == 400
+    assert submit(speech=audio(vol=0)).status_code == 400
+    assert (
+        c.post(path, headers={"origin": "https://example.invalid"}).status_code == 403
+    )
+    calls = []
+
+    async def score(lang, text, category, pcm):
+        calls.append((lang, text, category, len(pcm)))
+        if text == "No.":
+            raise ise.EvaluationError("未计分")
+        return ise.parse(
+            b'<read_sentence total_score="84.99" accuracy_score="82"><sentence content="We" total_score="83"><word content="We" total_score="83"><syll content="wi" syll_score="80"><phone content="w" dp_message="16"/></syll></word></sentence></read_sentence>',
+            lang,
+        )
+
+    monkeypatch.setattr(ise, "evaluate", score)
+    assert submit("No.").status_code == 422
+    out = submit().json()
+    assert out["total"] == 84.99 and out["accuracy"] == 82
+    assert out["sentences"][0]["total"] == 83
+    assert out["words"][0]["syllables"][0]["score"] == 80
+    assert "漏读" in out["words"][0]["issue"]
+    assert calls[-1] == ("en", "We went home.", "read_sentence", 32000)
+    assert submit("风吹过。" * 40, "zh").is_success
+    assert calls[-1] == ("zh", "风吹过。" * 40, "read_chapter", 32000)
+    state = c.get("/api/me").json()
+    assert state["events"] == state["clips"] == []
+    assert not s.active

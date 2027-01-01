@@ -5,8 +5,10 @@ import asyncio, hashlib, hmac, json, os, re, secrets, sqlite3, time, wave, io, a
 from fastapi import FastAPI, HTTPException, Request, Depends, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse, JSONResponse
+from starlette.datastructures import UploadFile
 from pydantic import BaseModel, Field
 import ise
+import transcribe
 
 ROOT = Path(__file__).parent.resolve()
 CONTENT = Path(os.getenv("CONTENT", ROOT / "content"))
@@ -103,10 +105,17 @@ async def guard(req, call_next):
         expected = os.environ.get("ORIGIN") or str(req.base_url).rstrip("/")
         if (origin and origin != expected) or req.headers.get("x-speak") != "1":
             return JSONResponse({"detail": "请求来源不匹配"}, 403)
-        if not req.headers.get(
-            "content-length", "0" if req.method == "DELETE" else ""
-        ).isdigit() or int(req.headers.get("content-length", "0")) > (
-            LIMIT if req.url.path in ("/api/clips", "/api/score") else 2000000
+        max_body = {
+            "/api/clips": LIMIT,
+            "/api/score": LIMIT,
+            "/api/transcribe": 180 * 32000 + 44,
+            "/api/quick-score": 180 * 32000 + 16384,
+        }.get(req.url.path, 2000000)
+        if (
+            not req.headers.get(
+                "content-length", "0" if req.method == "DELETE" else ""
+            ).isdigit()
+            or int(req.headers.get("content-length", "0")) > max_body
         ):
             return JSONResponse({"detail": "请求过大或长度无效"}, 413)
     r = await call_next(req)
@@ -314,6 +323,7 @@ def load_state(u):
         clips=clips,
         catalog=catalog,
         configured=ise.ready(),
+        transcription=transcribe.ready(),
     )
 
 
@@ -406,8 +416,7 @@ def restore(items: list[Event], u=Depends(user)):
         return {"count": con.total_changes}
 
 
-async def read_audio(req):
-    wav = await req.body()
+def read_audio(wav):
     if len(wav) > LIMIT:
         fail("录音最长十分钟")
     try:
@@ -428,7 +437,7 @@ async def read_audio(req):
 async def save_clip(req: Request, cid: str, scope: str, u=Depends(user)):
     target(course(cid), scope)
     limit("clip:" + u, 15)
-    wav, _ = await read_audio(req)
+    wav, _ = read_audio(await req.body())
     key = secrets.token_hex(16)
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
@@ -469,12 +478,7 @@ slots = asyncio.Semaphore(3)
 active = set()
 
 
-@app.post("/api/score")
-async def score(req: Request, cid: str, scope: str, u=Depends(user)):
-    d = course(cid)
-    text, category = target(d, scope)
-    if not category:
-        fail("脱稿练习请回听自评")
+def check_quota(u):
     if not ise.ready():
         fail("评测未配置，可先录音和回听", 503)
     if u in active or slots.locked():
@@ -482,15 +486,18 @@ async def score(req: Request, cid: str, scope: str, u=Depends(user)):
     limit("user:" + u, 12)
     limit("all", 40)
     limit("hour:" + u, 100, 3600)
-    _, pcm = await read_audio(req)
+
+
+async def evaluate(u, lang, text, category, wav):
+    _, pcm = read_audio(wav)
     if len(pcm) > 180 * 32000:
         fail("录音超过三分钟，请保留原录音，逐段评测。")
-    if u in active:
+    if u in active or slots.locked():
         fail("评测进行中", 429)
     active.add(u)
     try:
         async with slots:
-            result = await ise.evaluate(d["lang"], text, category, pcm)
+            return await ise.evaluate(lang, text, category, pcm)
     except ise.EvaluationError as e:
         fail(str(e), 422)
     except TimeoutError:
@@ -499,6 +506,85 @@ async def score(req: Request, cid: str, scope: str, u=Depends(user)):
         fail("无法完成评测，请检查网络或服务配置", 502)
     finally:
         active.discard(u)
+
+
+@app.post("/api/transcribe")
+async def transcript(req: Request, lang: str, u=Depends(user)):
+    if lang not in ("en", "zh"):
+        fail("请选择英语或普通话。")
+    if not transcribe.ready():
+        fail("自动转写未配置，请联系管理员安装语音模型。", 503)
+    limit("asr:" + u, 6)
+    limit("asr-all", 18)
+    limit("asr-hour:" + u, 60, 3600)
+    _, pcm = read_audio(await req.body())
+    if transcribe.LOCK.locked():
+        fail("正在处理其他录音，请稍后重试转写。", 429)
+    try:
+        text = await transcribe.run(lang, pcm)
+    except TimeoutError:
+        fail("转写超时，请重试或缩短录音。", 504)
+    except Exception:
+        fail("转写失败，请重试或检查语音模型。", 502)
+    if not text or not any(c.isalpha() for c in text):
+        fail("没有识别到有效语音，请回听并检查所选语言。", 422)
+    return {"text": text}
+
+
+def quick_text(lang, raw):
+    if not isinstance(raw, str) or not raw.strip() or len(raw) > 5000:
+        fail("请核对转写稿，最多 5000 个字符。")
+    text = " ".join(raw.split())
+    if lang == "en":
+        if not re.search("[a-zA-Z]", text) or not re.fullmatch(
+            r"""[a-zA-Z0-9 .,!?:;'’‘"“”…—–-]+""", text
+        ):
+            fail("请使用英文和常用标点，检查所选语言。")
+        pattern = r"[a-zA-Z0-9]+(?:['’-][a-zA-Z0-9]+)*"
+        units = re.findall(pattern, text)
+        if len(units) > 1000 or any(
+            len(line.encode()) > 1024 or len(re.findall(pattern, line)) > 100
+            for line in re.split(r"[.!?;]", text)
+        ):
+            fail("请核对英文断句，每句最多 100 词、1024 字节，全文最多 1000 词。")
+    elif lang == "zh":
+        units = re.findall(r"[一-鿿]", text)
+        if not units or not re.fullmatch(
+            r"""[一-鿿 ，。！？、：；“”‘’…—,.!?:;]+""", text
+        ):
+            fail("请使用汉字和常用标点，数字请写成汉字。")
+        if any(
+            len(re.findall("[一-鿿]", line)) > 100
+            for line in re.split("[。！？.!?]", text)
+        ):
+            fail("请核对普通话断句，每句最多 100 个汉字。")
+    else:
+        fail("请选择英语或普通话。")
+    return text, "read_chapter" if len(units) > 100 else "read_sentence"
+
+
+@app.post("/api/quick-score")
+async def quick_score(req: Request, u=Depends(user)):
+    check_quota(u)
+    async with req.form(max_files=1, max_fields=2, max_part_size=16384) as form:
+        lang = form.get("lang")
+        text, category = quick_text(lang, form.get("text"))
+        file = form.get("audio")
+        if not isinstance(file, UploadFile):
+            fail("请先录音。")
+        wav = await file.read()
+    # Ad hoc text, scores and recordings stay out of course history.
+    return await evaluate(u, lang, text, category, wav)
+
+
+@app.post("/api/score")
+async def score(req: Request, cid: str, scope: str, u=Depends(user)):
+    d = course(cid)
+    text, category = target(d, scope)
+    if not category:
+        fail("脱稿练习请回听自评")
+    check_quota(u)
+    result = await evaluate(u, d["lang"], text, category, await req.body())
     with db() as con:
         threshold = Settings(
             **json.loads(

@@ -116,13 +116,12 @@ def word_detail(w, lang):
                 add(f"第 {i} 音节有误")
             if score is not None or wrong:
                 parts.append(dict(index=i, score=score))
-        if parts and (len(syllables) > 1 or errors):
+        if parts:
             item["syllables"] = parts
-        if not errors:
-            for p in w.iter("phone"):
-                issue = READING_ERRORS.get(p.get("dp_message"))
-                if issue and speech_text(p):
-                    add(f"音素 {speech_text(p)} {issue}")
+        for p in w.iter("phone"):
+            issue = READING_ERRORS.get(p.get("dp_message"))
+            if issue and issue not in errors and speech_text(p):
+                add(f"音素 {speech_text(p)} {issue}")
     item["issue"] = "、".join(errors) or None
     return item
 
@@ -177,7 +176,7 @@ def params(lang, text, category):
             rstcd="utf8",
             rst="entirety",
             ise_unite="1",
-            extra_ability="multi_dimension",
+            extra_ability="multi_dimension;syll_phone_err_msg",
             text="\ufeff" + text,
             ttp_skip=True,
         ),

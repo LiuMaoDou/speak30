@@ -4,6 +4,7 @@ import {
   needsReview,
   normalize,
 } from "./review.js";
+import { mountQuick } from "./quick.js";
 import { recorder } from "./recorder.js";
 const base = new URL("../", import.meta.url).pathname.slice(0, -1);
 const $ = (s) => document.querySelector(s),
@@ -78,16 +79,19 @@ function dialog(title, body) {
 }
 async function api(path, method = "GET", data) {
   const headers = { "X-Speak": "1" };
-  if (data && !(data instanceof Blob))
+  const binary = data instanceof Blob || data instanceof FormData;
+  if (data && !binary)
     headers["Content-Type"] = "application/json";
   const r = await fetch(base + "/api/" + path, {
     method,
     headers,
-    body: data instanceof Blob ? data : JSON.stringify(data),
+    body: binary ? data : JSON.stringify(data),
     keepalive: path === "events",
   });
   if (!r.ok) {
     if (r.status === 401 && state) {
+      if (path === "quick-score" || path.startsWith("transcribe?"))
+        throw Error("登录已过期。请在新标签页登录同一账号，再回到本页重试。");
       location.reload();
       throw Error("请重新登录");
     }
@@ -761,10 +765,11 @@ function drillButton(type, key, label, text) {
     title,
   );
 }
-function retry({ word: w, hit }) {
+function retry({ word: w, hit }, source) {
+  const lang = source.lang;
   const text = hit?.sentence.text,
     key = normalize(w.text);
-  const tracks = current.pronunciations || {};
+  const tracks = source.pronunciations || {};
   const audio =
     tracks[key + (w.symbol || "").replace(/0$/, "5")] || tracks[key];
   const quote = hit
@@ -777,15 +782,18 @@ function retry({ word: w, hit }) {
   return `<div class="retry">
     <div class="word-line">${wordLabel(w)}</div>${syllables(w)}
     ${hit ? `<p class="context" lang="${lang}">${quote}</p>` : "<small>未能唯一定位原句</small>"}
-    <div class="drills">${drillButton("words", audio, lang === "en" ? "听单词" : "听单字", w.text)}
-    ${hit ? drillButton("sentences", hit.sentence.track, "听原句", text) : ""}</div>
+    ${source === current ? `<div class="drills">${drillButton("words", audio, lang === "en" ? "听单词" : "听单字", w.text)}
+    ${hit ? drillButton("sentences", hit.sentence.track, "听原句", text) : ""}</div>` : ""}
   </div>`;
 }
-function feedback(e) {
+function feedback(e, lesson = current) {
+  const lang = lesson.lang;
+  const quick = lesson !== current;
+  const renderRetry = (row) => retry(row, lesson);
   const v = e.data,
     pass = v.total >= settings.threshold,
     zh = lang === "zh";
-  const rows = aligned(e),
+  const rows = quick ? matchWords(lesson, e) : aligned(e),
     review = rows.filter((r) => needsReview(r.word, settings.threshold));
   const keys = zh
     ? ["phone", "tone", "fluency", "integrity"]
@@ -800,21 +808,22 @@ function feedback(e) {
       : "";
   const count = review.length;
   const sub = v.sentences || [];
-  const source = sub.length ? matchSentences(current, e) : [];
+  const source = sub.length && !quick ? matchSentences(lesson, e) : [];
   return `<div class="result">
-  <small>讯飞评测 · ${esc(new Date(e.ts).toLocaleString("zh-CN"))}</small>
+  <small>讯飞评测 · ${quick ? "按转写稿评分 · 目标 " + settings.threshold + " 分 · " : ""} ${esc(new Date(e.ts).toLocaleString("zh-CN"))}</small>
   <strong>${pass ? "已达标" : "继续练习"} · ${points(v.total)} 分</strong>
   <div class="metrics">${keys.map((k) => `<div><span>${dimensions[k][0]}</span><b>${points(v[k])}</b></div>`).join("")}</div>
-  ${advice ? `<p class="advice"><b>练习建议</b>　${advice}</p>` : ""}
+  ${quick ? `<small>完整度反映录音与转写稿的吻合程度。评分不涉及内容、逻辑或观点。缺失项显示为不可用。</small>` : ""}
+  ${advice ? `<p class="advice"><b>本站练习建议</b>　${advice}</p>` : ""}
   ${
     count
-      ? `<h3>建议重练 · ${count} 处</h3>${review.slice(0, 3).map(retry).join("")}
-    ${count > 3 ? `<details><summary>其余 ${count - 3} 处重练建议</summary>${review.slice(3).map(retry).join("")}</details>` : ""}`
+      ? `<h3>建议重练 · ${count} 处</h3>${review.slice(0, 3).map(renderRetry).join("")}
+    ${count > 3 ? `<details><summary>其余 ${count - 3} 处重练建议</summary>${review.slice(3).map(renderRetry).join("")}</details>` : ""}`
       : ""
   }
   ${
     sub.length
-      ? `<details><summary>${zh ? "分句" : "逐句"}评分 · ${sub.length} 句</summary>${sub
+      ? `<details ${quick ? "open" : ""}><summary>${zh ? "分句" : "逐句"}评分 · ${sub.length} 句</summary>${sub
           .map(
             (s, i) =>
               `<div class="sentence-score"><b>${i + 1}. ${esc(s.text)}</b>${s.total != null ? " · " + points(s.total) + " 分" : ""}<small>${keys
@@ -829,7 +838,7 @@ function feedback(e) {
   }
   ${
     rows.length
-      ? `<details><summary>${zh ? "逐字反馈" : "逐词反馈"} · ${rows.length} ${zh ? "字" : "词"}</summary>
+      ? `<details ${quick ? "open" : ""}><summary>${zh ? "逐字反馈" : "逐词反馈"} · ${rows.length} ${zh ? "字" : "词"}</summary>
   <small>${zh ? "拼音数字 1–4 表示声调，5 表示轻声。" : ""}只列出讯飞返回的分数和错误标记。</small>
   ${rows.map(({ word }) => `<div class="unit">${wordLabel(word)}${syllables(word)}</div>`).join("")}</details>`
       : "<small>本次没有可用的字词明细。</small>"
@@ -1227,7 +1236,7 @@ async function act(cmd, el) {
           e.course === current.id &&
           e.data.version === current.version,
       );
-      dialog("最近评测", h.reverse().slice(0, 5).map(feedback).join(""));
+      dialog("最近评测", h.reverse().slice(0, 5).map((e) => feedback(e)).join(""));
       break;
     }
     case "done":
@@ -1481,6 +1490,9 @@ async function boot() {
             : home()) +
     "</main>";
   if (current) bindRoom();
+  else if (path === "/") {
+    mountQuick($("#content"), { api, icon, fmt, state, feedback });
+  }
 }
 boot().catch((e) => {
   shell.innerHTML = `<main class="narrow"><h2>加载失败</h2><a href="${base}/">重新打开</a></main>`;

@@ -9,9 +9,10 @@ services:
     volumes:
       - ${STORAGE:-./data}:/data
       - ${COURSES:-./content}:/content:ro
+      - ${ASR_DIR:-./asr-model}:/app/asr-model:ro
     read_only: true
     tmpfs: [/tmp]
-    mem_limit: 384m
+    mem_limit: ${MEM_LIMIT:-1g}
     pids_limit: 96
     security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
