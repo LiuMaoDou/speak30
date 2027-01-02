@@ -47,8 +47,7 @@ let waiting = false,
   toastTimer,
   recording,
   processing = false,
-  paused = false,
-  playback = null,
+  player = null,
   active = 0,
   repeating = false,
   shadow = false,
@@ -57,9 +56,6 @@ let waiting = false,
   clipBlob,
   clipScope,
   focused = false,
-  tts = false,
-  utter,
-  playingMine = false,
   begin,
   practiced = 0,
   saving = false,
@@ -353,6 +349,7 @@ function segment(s) {
       : 0;
 }
 function panel(open = false) {
+  if (player?.drill && $("#practice").contains(player.drill)) stop();
   const bestScore = best(current.id, scope);
   const mineReady = clipBlob && scope === clipScope;
   const report = state.events.findLast(
@@ -376,7 +373,7 @@ function panel(open = false) {
  }
  ${
    !recording && mineReady
-     ? `<div class="group">${button("mine", playingMine ? "pause" : "headphones", playingMine ? "暂停" : "回听")}${ib("save", "save", "保存到账号")}${ib("discard", "trash-2", "删除本地录音")}</div>
+     ? `<div class="group">${button("mine", "headphones", "回听")}${ib("save", "save", "保存到账号")}${ib("discard", "trash-2", "删除本地录音")}</div>
  ${scope === "challenge" ? button("self", "book-open", "自我评价") : `<button type="button" class="wide" data-cmd="score" ${processing || !state.configured ? "disabled" : ""}>${processing ? "正在评测…" : state.configured ? "提交讯飞评测" : "评测未配置"}</button>`}
  `
      : ""
@@ -395,6 +392,7 @@ function panel(open = false) {
       ib("fold", "chevron-down", "收起面板", "bare fold"),
     );
   }
+  playUI();
 }
 function fold() {
   if ($("#mobilePractice.open")) {
@@ -417,34 +415,122 @@ function highlight(i) {
     }
   }
 }
-function playUI(on) {
+// Keep the original labels for each entry point (article, practice panel, dock).
+const changedButtons = new Map();
+function playUI() {
+  for (const [el, original] of changedButtons) {
+    el.innerHTML = original.html;
+    el.title = original.title;
+    el.setAttribute("aria-label", original.title);
+    el.classList.remove("on");
+  }
+  changedButtons.clear();
+  const action = player?.paused ? "继续" : "暂停";
+  const symbol = player?.paused ? "play" : "pause";
+  function mark(el, text = false) {
+    if (!el) return;
+    changedButtons.set(el, { html: el.innerHTML, title: el.title });
+    el.innerHTML = icon(symbol) + (text ? action : "");
+    el.title = action + " · " + el.title;
+    el.setAttribute("aria-label", el.title);
+    el.classList.add("on");
+  }
+  const s = player?.scope;
+  if (s) {
+    for (const el of $$(`button[data-cmd="listen:${s}"]`)) mark(el);
+    if (repeating) mark($(`button[data-cmd="loop:${s}"]`));
+  } else if (player?.drill) mark(player.drill, true);
+  else if (player?.audio === mine) mark($("[data-cmd=mine]"), true);
+
+  let title = "全文播放";
+  if (player?.drill)
+    title = player.drill.dataset.cmd.startsWith("drill:words")
+      ? "字词示范"
+      : "原句示范";
+  else if (player?.audio === mine) title = "录音回听";
+  else if (s && s !== "all") title = labelScope(s);
   $("#at").textContent =
-    (shadow ? "自动跟读 · " : "") +
-    (playback && playback !== "all" ? labelScope(playback) : "全文播放");
+    (player?.paused ? "已暂停 · " : shadow && s ? "自动跟读 · " : "") + title;
   $("[data-cmd=practice]").innerHTML =
     icon("mic") + (recording ? "录音中" : "我来读");
   const p = $("[data-cmd=play]");
-  p.innerHTML = icon(on ? "pause" : "play");
-  p.title = on ? "暂停" : "播放";
+  p.innerHTML = icon(player ? symbol : "play");
+  p.title = player ? action : "播放" + labelScope("all");
   p.setAttribute("aria-label", p.title);
   $("[data-cmd=repeat]").classList.toggle("on", repeating);
   $("[data-cmd=shadow]").classList.toggle("on", shadow);
 }
 function stop() {
-  stopDrill();
   clearTimeout(loopTimer);
   cancelAnimationFrame(interval);
-  sound.pause();
-  phrase.pause();
-  mine.pause();
-  playingMine = false;
-  if (utter) {
-    utter.onend = null;
-    utter.onerror = null;
-    window.speechSynthesis.cancel();
-    utter = null;
+  const old = player;
+  player = null;
+  if (old?.audio) {
+    old.audio.onended = old.audio.onpause = old.audio.onplay = null;
+    old.audio.pause();
   }
-  if (current && $("#at")) playUI(false);
+  if (old?.utter) {
+    old.utter.onend = old.utter.onerror = null;
+    window.speechSynthesis.cancel();
+    if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+  }
+  if (current && $("#at")) playUI();
+}
+
+// Only switching sources or finishing a track should discard its position.
+async function togglePlayback() {
+  const track = player;
+  track.paused = !track.paused;
+  playUI();
+  if (track.utter) {
+    if (track.paused) window.speechSynthesis.pause();
+    else window.speechSynthesis.resume();
+  } else if (track.paused) {
+    cancelAnimationFrame(interval);
+    track.position = track.audio.currentTime;
+    track.audio.pause();
+    if (track.audio === sound) timeUI();
+  } else {
+    // WebKit can report the previous seek position just after pausing.
+    if (Math.abs(track.audio.currentTime - track.position) > 0.03)
+      track.audio.currentTime = track.position;
+    await playAudio(track);
+  }
+}
+async function playAudio(track) {
+  player = track;
+  const { audio } = track;
+  audio.onpause = () => {
+    if (player !== track || track.paused || !audio.paused || audio.ended)
+      return;
+    track.position = audio.currentTime;
+    track.paused = true;
+    cancelAnimationFrame(interval);
+    playUI();
+  };
+  audio.onplay = () => {
+    if (player !== track || !track.paused || audio.paused) return;
+    track.paused = false;
+    playUI();
+    if (audio === sound) tick();
+  };
+  audio.onended = () => {
+    if (player !== track || !audio.ended) return;
+    if (track.scope) endpart();
+    else stop();
+  };
+  playUI();
+  try {
+    await audio.play();
+    if (player === track && !track.paused && audio === sound) {
+      cancelAnimationFrame(interval);
+      tick();
+    }
+  } catch (err) {
+    if (player !== track || track.paused || err.name === "AbortError") return;
+    stop();
+    toast("音频无法播放，请重试");
+  }
 }
 let dragging = false,
   lastPaint = -1;
@@ -460,9 +546,8 @@ function timeUI() {
   if (s) highlight(s.id);
 }
 function endpart() {
-  const was = playback;
+  const was = player.scope;
   stop();
-  paused = false;
   if (shadow && was?.startsWith("p")) {
     const i = segment(was),
       s = current.segments[i - 1];
@@ -479,126 +564,93 @@ function endpart() {
           : Math.max(3, s.text.length / (lang === "zh" ? 4 : 14))),
     );
   } else if (repeating) listen(was);
-  else finishPlayback();
+  else finishPlayback(was);
 }
-function finishPlayback() {
-  if (playback === "all" || sound.ended) {
+function finishPlayback(was) {
+  if (was === "all" || sound.ended) {
     $("#seek").value = 0;
     $("#elapsed").textContent = "0:00";
     lastPaint = -1;
   }
-  playback = null;
   highlight(0);
-  playUI(false);
+  playUI();
+}
+function reachedBoundary() {
+  return player?.end != null && sound.currentTime >= player.end - 0.016;
 }
 function tick() {
-  if (sound.paused) return;
+  if (sound.paused || player?.audio !== sound) return;
   timeUI();
-  if (
-    playback?.startsWith("p") &&
-    sound.currentTime >= current.segments[segment(playback) - 1].end - 0.016
-  ) {
-    endpart();
-    return;
-  }
+  if (reachedBoundary()) return endpart();
   interval = requestAnimationFrame(tick);
 }
-sound.onended = endpart;
-phrase.onended = endpart;
 sound.ontimeupdate = () => {
-  if (
-    document.hidden &&
-    !sound.paused &&
-    playback?.startsWith("p") &&
-    sound.currentTime >= current.segments[segment(playback) - 1].end - 0.016
-  )
-    endpart();
+  if (document.hidden && !sound.paused && reachedBoundary()) endpart();
 };
-function speak(s, i) {
-  if (!window.speechSynthesis) {
-    toast("当前浏览器没有设备朗读功能");
-    return;
-  }
-  const part = s === "all" ? current.segments[i - 1] : null;
-  utter = new SpeechSynthesisUtterance(part ? part.text : textFor(s));
+function speak(track, text, done) {
+  if (!window.speechSynthesis) return toast("当前浏览器没有设备朗读功能");
+  const utter = new SpeechSynthesisUtterance(text);
   utter.lang = lang === "en" ? "en-US" : "zh-CN";
   utter.rate = settings.speed;
+  player = track;
+  track.utter = utter;
+  utter.onend = () => {
+    if (player?.utter === utter) done();
+  };
+  utter.onerror = () => {
+    if (player?.utter !== utter) return;
+    stop();
+    toast("设备语音不可用，请检查系统语言包");
+  };
+  playUI();
+  window.speechSynthesis.speak(utter);
+}
+function speakLesson(s, i) {
+  const part = s === "all" ? current.segments[i - 1] : null;
   highlight(part ? i : segment(s));
   if (!current.duration) {
     $("#seek").value = i - 1;
     $("#elapsed").textContent = "第 " + i + " 段";
   }
-  utter.onend = () => {
-    if (s === "all" && i < current.segments.length) speak(s, i + 1);
+  speak({ scope: s }, part ? part.text : textFor(s), () => {
+    if (s === "all" && i < current.segments.length) speakLesson(s, i + 1);
     else endpart();
-  };
-  utter.onerror = () => {
-    stop();
-    toast("设备语音不可用，请检查系统语言包");
-  };
-  window.speechSynthesis.speak(utter);
-  playUI(true);
+  });
 }
-async function listen(s, resume = false, from = null) {
-  if (recording || processing) {
-    toast("请先结束录音或评测");
-    return;
-  }
-  const last = active;
+async function listen(s, from = null) {
+  if (recording || processing) return toast("请先结束录音或评测");
   stop();
-  paused = false;
-  playback = s;
   if (s !== scope) {
     scope = s;
     panel();
   }
   const n = segment(s) || 1;
-  tts = !current.duration || s.startsWith("s");
-  if (s.startsWith("s") && current.focus[+s.slice(1) - 1]?.track) {
-    tts = false;
-    if (!resume)
-      phrase.src =
-        base +
-        "/api/focus/" +
-        current.id +
-        "/" +
-        s.slice(1) +
-        "?v=" +
-        current.version;
+  const focus = s.startsWith("s") && current.focus[+s.slice(1) - 1];
+  if (focus?.track) {
+    phrase.src =
+      base +
+      "/api/focus/" +
+      current.id +
+      "/" +
+      s.slice(1) +
+      "?v=" +
+      current.version;
     phrase.playbackRate = settings.speed;
     highlight(n);
-    try {
-      await phrase.play();
-      playUI(true);
-    } catch (err) {
-      if (err.name !== "AbortError") toast("专项音频无法加载");
-    }
-    return;
+    return playAudio({ scope: s, audio: phrase });
   }
-  if (tts) {
-    if (s.startsWith("s") && current.duration) {
-      const f = current.focus[+s.slice(1) - 1];
-      if (current.segments[f.segment - 1].text === f.quote) {
-        playback = "p" + f.segment;
-        tts = false;
-      } else toast("短语单独朗读使用设备语音，原声可听对应段落");
-    }
-    if (tts) {
-      speak(s, from ?? (resume && last ? last : n));
-      return;
-    }
+  const part = current.segments[n - 1];
+  if (!current.duration || (focus && part.text !== focus.quote)) {
+    if (current.duration) toast("短语单独朗读使用设备语音，原声可听对应段落");
+    return speakLesson(s, from ?? n);
   }
-  if (!resume)
-    sound.currentTime =
-      from ?? (s === "all" ? 0 : current.segments[n - 1].start);
+  sound.currentTime = from ?? (s === "all" ? 0 : part.start);
   sound.playbackRate = settings.speed;
-  try {
-    await sound.play();
-    playUI(true);
-    tick();
-  } catch (e) {
-    if (e.name !== "AbortError") toast("音频没有加载成功，请重试");
-  }
+  return playAudio({
+    scope: s,
+    audio: sound,
+    end: s === "all" ? null : part.end,
+  });
 }
 function clearClip() {
   if (clipUrl) URL.revokeObjectURL(clipUrl);
@@ -610,11 +662,9 @@ function clearClip() {
 async function startRecording(s) {
   if (processing || recording) return;
   stop();
-  paused = false;
-  playback = null;
   shadow = repeating = false;
   highlight(0);
-  playUI(false);
+  playUI();
   if (clipBlob && !confirm("开始新录音会替换本页未保存的录音，继续吗？"))
     return;
   if (!navigator.mediaDevices?.getUserMedia)
@@ -846,63 +896,23 @@ function feedback(e, lesson = current) {
   </div>`;
 }
 
-let drillPlayer, drillButtonActive;
-function stopDrill() {
-  drillPlayer?.pause();
-  drillPlayer = null;
-  drillButtonActive?.classList.remove("on");
-  drillButtonActive?.setAttribute("aria-pressed", "false");
-  drillButtonActive = null;
-}
 async function playDrill(id, el) {
-  const same = drillButtonActive === el;
+  if (player?.drill === el) return togglePlayback();
   stop();
-  paused = false;
-  playback = null;
   highlight(0);
-  playUI(false);
-  if (same) return;
   const [kind, key] = id.split("-");
-  const row = el.closest(".retry");
-  drillButtonActive = el;
-  el.classList.add("on");
-  el.setAttribute("aria-pressed", "true");
   if (key === "device") {
-    const part = row.querySelector(
-      kind === "words" ? ".word-line b" : ".context",
-    );
-    utter = new SpeechSynthesisUtterance(part.textContent);
-    utter.lang = lang === "en" ? "en-US" : "zh-CN";
-    utter.rate = settings.speed;
-    utter.onend = () => {
-      utter = null;
-      stopDrill();
-    };
-    utter.onerror = () => {
-      utter = null;
-      stopDrill();
-      toast("设备朗读不可用，请检查语音包");
-    };
-    window.speechSynthesis.speak(utter);
-    return;
+    const part = el
+      .closest(".retry")
+      .querySelector(kind === "words" ? ".word-line b" : ".context");
+    return speak({ drill: el }, part.textContent, stop);
   }
   const audio = new Audio(base + "/api/drill/" + kind + "/" + key);
-  drillPlayer = audio;
   audio.playbackRate = settings.speed;
-  audio.onended = () => {
-    if (drillPlayer === audio) stopDrill();
-  };
-  try {
-    await audio.play();
-  } catch {
-    if (drillPlayer === audio) {
-      stopDrill();
-      toast("示范音频无法加载，请重试");
-    }
-  }
+  return playAudio({ audio, drill: el });
 }
 modal.addEventListener("close", () => {
-  if (modal.contains(drillButtonActive)) stop();
+  if (player?.drill && modal.contains(player.drill)) stop();
 });
 async function score() {
   if (!clipBlob || scope !== clipScope || processing) return;
@@ -1096,6 +1106,8 @@ async function act(cmd, el) {
       break;
     case "loop":
     case "listen":
+      if (player?.scope === s && (a === "listen" || repeating))
+        return togglePlayback();
       shadow = false;
       repeating = a === "loop";
       await listen(s);
@@ -1108,26 +1120,12 @@ async function act(cmd, el) {
       $("#elapsed").textContent = "0:00";
       lastPaint = -1;
       scope = "all";
-      paused = false;
       panel();
       break;
     case "play":
-      if (drillButtonActive) {
-        stop();
-        break;
-      }
-      if ((!sound.paused || !phrase.paused || utter) && !paused) {
-        paused = true;
-        stop();
-        break;
-      }
-      if (paused && playback) {
-        await listen(playback, true);
-        break;
-      }
+      if (player) return togglePlayback();
       await listen(
         shadow ? "p" + (active || 1) : "all",
-        false,
         shadow
           ? null
           : current.duration
@@ -1152,7 +1150,7 @@ async function act(cmd, el) {
       break;
     case "repeat":
       repeating = !repeating;
-      playUI(!sound.paused || !phrase.paused || !!utter);
+      playUI();
       toast(repeating ? "已开启循环" : "已关闭循环");
       break;
     case "shadow":
@@ -1196,15 +1194,9 @@ async function act(cmd, el) {
       panel(true);
       break;
     case "mine":
-      if (playingMine) {
-        mine.pause();
-        playingMine = false;
-      } else {
-        stop();
-        await mine.play();
-        playingMine = true;
-      }
-      panel();
+      if (player?.audio === mine) return togglePlayback();
+      stop();
+      await playAudio({ audio: mine });
       break;
     case "save":
       el.disabled = true;
@@ -1329,8 +1321,9 @@ document.addEventListener("change", async (e) => {
     if (el.id === "rate") {
       sound.playbackRate = phrase.playbackRate = +el.value;
       await setPrefs({ speed: +el.value });
-      if (drillPlayer) drillPlayer.playbackRate = +el.value;
-      if (utter && playback) await listen(playback, false, active);
+      if (player?.drill && player.audio) player.audio.playbackRate = +el.value;
+      if (player?.utter && player.scope && !player.paused)
+        await listen(player.scope, active);
     }
     if (el.id === "import" && el.files[0]) {
       const doc = JSON.parse(await el.files[0].text());
@@ -1377,10 +1370,6 @@ function bindRoom() {
     sound.preload = "none";
     sound.src = base + "/api/audio/" + current.id + "?v=" + current.version;
   }
-  mine.onended = () => {
-    playingMine = false;
-    panel();
-  };
   $("#seek").onpointerdown = () => {
     dragging = true;
   };
@@ -1395,7 +1384,6 @@ function bindRoom() {
     repeating = false;
     listen(
       "all",
-      false,
       current.duration
         ? +e.target.value
         : Math.min(current.segments.length, 1 + Number(e.target.value)),
@@ -1406,11 +1394,7 @@ function bindRoom() {
   setInterval(() => {
     if (
       recording ||
-      drillPlayer ||
-      !sound.paused ||
-      !phrase.paused ||
-      !mine.paused ||
-      utter
+      (player && !player.paused && (player.utter || !player.audio.paused))
     ) {
       practiced++;
       if (practiced >= 15) flush();
